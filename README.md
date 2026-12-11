@@ -12,7 +12,7 @@ concurrency primitive [`left-right`](https://crates.io/crates/left-right).
 
 The trade-off exposed by this module is one of eventual consistency: writes are not visible to
 readers except following explicit synchronization. Specifically, readers only see the
-operations that preceeded the last call to `WriteHandle::flush` by a writer. This lets
+operations published by the writer's last call to `WriteHandle::publish`. This lets
 writers decide how stale they are willing to let reads get. They can refresh the map after
 every write to emulate a regular concurrent `HashMap`, or they can refresh only occasionally to
 reduce the synchronization overhead at the cost of stale reads.
