@@ -817,3 +817,144 @@ fn insert_remove_entry() {
     assert!(r.is_empty());
     assert!(r.get(&x).is_none());
 }
+
+#[test]
+fn replace_and_clear_drop_counts_and_key_clones() {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct CountKey {
+        id: u64,
+        clones: Arc<AtomicUsize>,
+    }
+
+    impl Clone for CountKey {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::SeqCst);
+            Self {
+                id: self.id,
+                clones: Arc::clone(&self.clones),
+            }
+        }
+    }
+
+    impl PartialEq for CountKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for CountKey {}
+    impl Hash for CountKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[derive(Debug)]
+    struct CountVal {
+        id: u64,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for CountVal {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for CountVal {}
+    impl Hash for CountVal {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+    impl Drop for CountVal {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let key_clones = Arc::new(AtomicUsize::new(0));
+    let val_drops = Arc::new(AtomicUsize::new(0));
+    let mk_key = |id| CountKey {
+        id,
+        clones: Arc::clone(&key_clones),
+    };
+    let mut created_vals = 0usize;
+    let mut mk_val = |id| {
+        created_vals += 1;
+        CountVal {
+            id,
+            drops: Arc::clone(&val_drops),
+        }
+    };
+
+    {
+        let (mut w, r) = unsafe { evmap::new_assert_stable::<CountKey, CountVal>() };
+
+        // Populate inline Short (key 1), spilled Short (key 2), and Long HashBag (key 3)
+        // before the first publish so sync_with / ValuesInner::alias covers all variants.
+        w.insert(mk_key(1), mk_val(10));
+        for i in 0..8 {
+            w.insert(mk_key(2), mk_val(100 + i));
+        }
+        for i in 0..40 {
+            w.insert(mk_key(3), mk_val(1000 + i));
+        }
+        // First publish exposes the initial writes; the second publish syncs the
+        // second map via sync_with / ValuesInner::alias across all three bag states.
+        w.publish();
+        w.publish();
+
+        assert_eq!(r.get(&mk_key(1)).unwrap().len(), 1);
+        assert_eq!(r.get(&mk_key(2)).unwrap().len(), 8);
+        assert_eq!(r.get(&mk_key(3)).unwrap().len(), 40);
+
+        // Updating existing keys must not clone the key during absorb_first.
+        key_clones.store(0, Ordering::SeqCst);
+        w.update(mk_key(1), mk_val(20));
+        w.update(mk_key(2), mk_val(200));
+        w.update(mk_key(3), mk_val(2000));
+        w.publish();
+        assert_eq!(key_clones.load(Ordering::SeqCst), 0);
+
+        for &(k, expected) in &[(1, 20), (2, 200), (3, 2000)] {
+            let vs = r.get(&mk_key(k)).unwrap();
+            assert_eq!(vs.len(), 1);
+            assert_eq!(vs.capacity(), 1);
+            assert_eq!(vs.get_one().unwrap().id, expected);
+        }
+
+        // Clearing an existing key must not clone the key either.
+        key_clones.store(0, Ordering::SeqCst);
+        w.clear(mk_key(1));
+        w.publish();
+        assert_eq!(key_clones.load(Ordering::SeqCst), 0);
+        assert_eq!(r.get(&mk_key(1)).unwrap().len(), 0);
+
+        // Updating and clearing brand-new keys inserts them (1 clone each in absorb_first).
+        key_clones.store(0, Ordering::SeqCst);
+        w.update(mk_key(4), mk_val(400));
+        w.clear(mk_key(5));
+        w.publish();
+        assert_eq!(key_clones.load(Ordering::SeqCst), 2);
+        assert_eq!(r.get(&mk_key(4)).unwrap().get_one().unwrap().id, 400);
+        assert_eq!(r.get(&mk_key(4)).unwrap().capacity(), 1);
+        assert_eq!(r.get(&mk_key(5)).unwrap().len(), 0);
+
+        // Empty Long bag downgrade via clear + fit.
+        for i in 0..40 {
+            w.insert(mk_key(6), mk_val(6000 + i));
+        }
+        w.publish();
+        w.clear(mk_key(6));
+        w.fit(mk_key(6));
+        w.publish();
+        let vs6 = r.get(&mk_key(6)).unwrap();
+        assert_eq!(vs6.len(), 0);
+        assert_eq!(vs6.capacity(), 1);
+    }
+
+    assert_eq!(val_drops.load(Ordering::SeqCst), created_vals);
+}
