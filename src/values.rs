@@ -33,7 +33,7 @@ where
     D: DropBehavior,
 {
     Short(smallvec::SmallVec<[Aliased<T, D>; 1]>),
-    Long(hashbag::HashBag<Aliased<T, D>, S>),
+    Long(Box<hashbag::HashBag<Aliased<T, D>, S>>),
 }
 
 impl<T, S> From<ValuesInner<T, S, crate::aliasing::NoDrop>> for Values<T, S> {
@@ -195,12 +195,27 @@ where
         ValuesInner::Short(smallvec::SmallVec::new())
     }
 
+    pub(crate) fn from_single(value: Aliased<T, D>) -> Self {
+        ValuesInner::Short(smallvec::SmallVec::from_buf([value]))
+    }
+
+    pub(crate) fn replace(&mut self, value: Aliased<T, D>) {
+        match self {
+            ValuesInner::Short(ref mut v) if !v.spilled() && v.len() == 1 => {
+                v[0] = value;
+            }
+            _ => {
+                *self = ValuesInner::from_single(value);
+            }
+        }
+    }
+
     pub(crate) fn with_capacity_and_hasher(capacity: usize, hasher: &S) -> Self {
         if capacity > BAG_THRESHOLD {
-            ValuesInner::Long(hashbag::HashBag::with_capacity_and_hasher(
+            ValuesInner::Long(Box::new(hashbag::HashBag::with_capacity_and_hasher(
                 capacity,
                 hasher.clone(),
-            ))
+            )))
         } else {
             ValuesInner::Short(smallvec::SmallVec::with_capacity(capacity))
         }
@@ -220,7 +235,9 @@ where
                 // we would only free one of them. If we alias the one we have in the hashbag, then
                 // once any instance gets remove from both sides, it'll be freed, which will
                 // invalidate the remaining references.
-                if v.len() < BAG_THRESHOLD && v.len() == v.set_len() {
+                if v.is_empty() {
+                    *self = ValuesInner::Short(smallvec::SmallVec::new());
+                } else if v.len() < BAG_THRESHOLD && v.len() == v.set_len() {
                     let mut short = smallvec::SmallVec::with_capacity(v.len());
                     // NOTE: this drain _must_ have a deterministic iteration order.
                     // that is, the items must be yielded in the same order regardless of whether
@@ -277,7 +294,7 @@ where
             // exact same original state, this change from short/long should occur exactly
             // the same.
             long.extend(v.drain(..));
-            *self = ValuesInner::Long(long);
+            *self = ValuesInner::Long(Box::new(long));
         }
     }
 
@@ -349,9 +366,10 @@ where
                 ValuesInner::Short(s.iter().map(|v| v.alias().change_drop()).collect())
             }
             ValuesInner::Long(l) => {
-                let mut long = hashbag::HashBag::with_hasher(hasher.clone());
+                let mut long =
+                    hashbag::HashBag::with_capacity_and_hasher(l.set_len(), hasher.clone());
                 long.extend(l.set_iter().map(|(v, n)| (v.alias().change_drop(), n)));
-                ValuesInner::Long(long)
+                ValuesInner::Long(Box::new(long))
             }
         }
     }
@@ -451,5 +469,56 @@ mod tests {
         // Now we have short values!
         assert!(v.is_short());
         assert_eq!(v.capacity(), 1);
+    }
+
+    #[test]
+    fn values_enum_boxes_long_variant() {
+        assert!(
+            std::mem::size_of::<Values<usize>>()
+                < std::mem::size_of::<hashbag::HashBag<usize, RandomState>>()
+        );
+    }
+
+    #[test]
+    fn replace_short_spilled_and_long() {
+        let hasher = RandomState::default();
+        let mut v = Values(ValuesInner::new());
+
+        // Replace on empty inline Short
+        v.0.replace(Aliased::from(10));
+        assert!(v.is_short());
+        assert_eq!(v.capacity(), 1);
+        assert_len!(v, 1);
+        assert_eq!(v.get_one(), Some(&10));
+
+        // Replace on 1-element inline Short (in-place overwrite)
+        v.0.replace(Aliased::from(20));
+        assert!(v.is_short());
+        assert_eq!(v.capacity(), 1);
+        assert_len!(v, 1);
+        assert_eq!(v.get_one(), Some(&20));
+
+        // Spill Short to heap, then replace back to inline Short
+        for i in 0..8 {
+            v.0.push(Aliased::from(i), &hasher);
+        }
+        assert!(v.is_short());
+        assert!(v.capacity() > 1);
+        v.0.replace(Aliased::from(99));
+        assert!(v.is_short());
+        assert_eq!(v.capacity(), 1);
+        assert_len!(v, 1);
+        assert_eq!(v.get_one(), Some(&99));
+
+        // Promote to Long HashBag, then replace back to inline Short
+        for i in 0..BAG_THRESHOLD {
+            v.0.push(Aliased::from(i), &hasher);
+        }
+        assert!(!v.is_short());
+        v.0.replace(Aliased::from(123));
+        assert!(v.is_short());
+        assert_eq!(v.capacity(), 1);
+        assert_len!(v, 1);
+        assert_eq!(v.get_one(), Some(&123));
     }
 }
